@@ -516,7 +516,16 @@ class Actor(NetworkAids):
                     self.gsp_networks = self.build_DDPG_gsp()
                     self.gsp_networks['learning_scheme'] = 'DDPG'
                     self.gsp_networks['output_size'] = self.gsp_network_output
-                    self.gsp_networks['replay'] = ReplayBuffer(self.mem_size, self.gsp_network_input, self.gsp_network_output, 'Continuous', recency_halflife=self.recency_halflife)
+                    # GSP_ACTION_CONDITIONED: the host (RL-CT) stores the head
+                    # obs AUGMENTED with the action encoding (one-hot), so the
+                    # replay's state columns must be gsp_network_input +
+                    # gsp_action_cond_dim wide — the exact width learn_gsp_mse's
+                    # store-width assert checks. Disengaged -> cond term is 0,
+                    # byte-identical legacy width.
+                    _gsp_replay_obs_width = self.gsp_network_input
+                    if getattr(self, 'gsp_action_conditioned_engaged', False):
+                        _gsp_replay_obs_width += int(self.gsp_action_cond_dim)
+                    self.gsp_networks['replay'] = ReplayBuffer(self.mem_size, _gsp_replay_obs_width, self.gsp_network_output, 'Continuous', recency_halflife=self.recency_halflife)
                     self.gsp_networks['learn_step_counter'] = 0
             elif learning_scheme == 'TD3':
                 if self.recurrent_gsp:

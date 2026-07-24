@@ -254,3 +254,47 @@ def test_choose_action_diagonal_raises_on_preds_row_mismatch():
     preds = T.zeros((8, agent.gsp_network_output))  # 8 rows, 9 actions
     with pytest.raises(ValueError, match='row-count mismatch'):
         agent.choose_action_diagonal(obs, preds, agent.networks, test=True)
+
+
+# ---------------------------------------------------------------------------
+# Replay width contract: the engaged head's replay stores AUGMENTED obs
+# (gsp_network_input + N) — the exact width learn_gsp_mse's #46 assert checks.
+# ---------------------------------------------------------------------------
+def test_action_conditioned_replay_width_and_learn_smoke():
+    agent = _actcond_agent(idx=16, GSP_BATCH_SIZE=8)
+    _in = agent.gsp_network_input          # 6
+    _n = 9
+    _k = agent.gsp_network_output          # 5
+    replay = agent.gsp_networks['replay']
+    assert replay.num_observations == _in + _n
+    assert replay.state_memory.shape[1] == _in + _n
+
+    # Store augmented (obs + one-hot) samples and run one supervised head
+    # learn step through learn_gsp_mse — the store-width assert must pass and
+    # the loss must be finite.
+    rng = np.random.default_rng(0)
+    for _ in range(64):
+        a = int(rng.integers(_n))
+        enc = np.zeros(_n, dtype=np.float32)
+        enc[a] = 1.0
+        s = np.concatenate([rng.normal(size=_in).astype(np.float32), enc])
+        label = rng.normal(size=_k).astype(np.float32)
+        agent.store_gsp_transition(s, label, 0, s, 0)
+    result = agent.learn_gsp_mse(agent.gsp_networks)
+    assert result is not None
+    _loss, _batch_corr = result
+    assert np.isfinite(float(_loss))
+
+
+def test_action_conditioned_off_replay_width_unchanged():
+    """Flag off -> replay width stays gsp_network_input (legacy regression)."""
+    cfg = _base_config()
+    agent = Actor(
+        id=17, config=cfg,
+        network='DDQN', input_size=31, output_size=9,
+        min_max_action=1, meta_param_size=0,
+        gsp=True, gsp_input_size=6, gsp_output_size=5,
+    )
+    replay = agent.gsp_networks['replay']
+    assert replay.num_observations == agent.gsp_network_input
+    assert replay.state_memory.shape[1] == agent.gsp_network_input

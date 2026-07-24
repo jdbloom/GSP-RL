@@ -70,6 +70,10 @@ class ReplayBuffer():
         self.mem_size = max_size
         self.mem_ctr = 0
         self.action_type = action_type
+        # Observation width of the state columns. Exposed as an attribute so
+        # width contracts (e.g. the GSP_ACTION_CONDITIONED store-width assert
+        # in learn_gsp_mse) can check it without peeking at state_memory.shape.
+        self.num_observations = num_observations
         self.gsp_obs_size = gsp_obs_size
         self.gsp_label_size = gsp_label_size
         self.recency_halflife = recency_halflife
