@@ -143,3 +143,158 @@ def test_action_conditioned_gate_rejects_non_dtraj_target():
             min_max_action=1, meta_param_size=0,
             gsp=True, gsp_input_size=6, gsp_output_size=1,
         )
+
+# ---------------------------------------------------------------------------
+# choose_action_diagonal — diagonal-Q selection over forecast-spliced obs
+# ---------------------------------------------------------------------------
+def _actcond_agent(idx=10, **cfg_overrides):
+    """Real DDQN actor with the action-conditioned head engaged (onehot, N=9)."""
+    cfg = _base_config(
+        GSP_ACTION_CONDITIONED=True,
+        GSP_ACTION_COND_ENCODING='onehot',
+        GSP_ACTION_COND_N=9,
+        **cfg_overrides,
+    )
+    return Actor(
+        id=idx, config=cfg,
+        network='DDQN', input_size=31, output_size=9,
+        min_max_action=1, meta_param_size=0,
+        gsp=True, gsp_input_size=6, gsp_output_size=5,
+    )
+
+
+# (a) Greedy argmax equals a manual per-action loop over q_eval diagonal scores.
+def test_choose_action_diagonal_greedy_matches_manual_loop():
+    agent = _actcond_agent(idx=10)
+    obs = np.random.randn(31).astype(np.float32)
+    gsp_state = np.random.randn(agent.gsp_network_input).astype(np.float32)
+    preds = agent.predict_gsp_actions(gsp_state, n_actions=9)  # (9, K)
+
+    # test=True with eval_epsilon default 0.0 -> pure greedy, no RNG consumed.
+    action = agent.choose_action_diagonal(obs, preds, agent.networks, test=True)
+
+    # Manual loop: score each spliced obs on its OWN action index.
+    device = agent.networks['q_eval'].device
+    diag_scores = []
+    with T.no_grad():
+        for a in range(9):
+            obs_a = np.concatenate([obs, preds[a].cpu().numpy()]).astype(np.float32)
+            q_row = agent.networks['q_eval'].forward(
+                T.tensor(obs_a, dtype=T.float).to(device)
+            )
+            diag_scores.append(float(q_row[a].item()))
+    assert action == int(np.argmax(diag_scores))
+
+
+# (b) epsilon=1.0 -> uniform-random action from action_space, exact RNG-stream
+#     parity with choose_action's DQN/DDQN branch (gate draw then choice draw).
+def test_choose_action_diagonal_epsilon_one_is_uniform_random():
+    agent = _actcond_agent(idx=11)
+    agent.epsilon = 1.0
+    obs = np.random.randn(31).astype(np.float32)
+    preds = agent.predict_gsp_actions(
+        np.random.randn(agent.gsp_network_input).astype(np.float32), n_actions=9
+    )
+
+    np.random.seed(1234)
+    actions = [
+        agent.choose_action_diagonal(obs, preds, agent.networks, test=False)
+        for _ in range(64)
+    ]
+
+    # Replay the exact RNG call order of choose_action's random branch:
+    # one gate draw, then one np.random.choice draw.
+    np.random.seed(1234)
+    expected = []
+    for _ in range(64):
+        np.random.random()
+        expected.append(int(np.random.choice(agent.action_space)))
+    assert actions == expected
+    assert set(actions) <= set(agent.action_space)
+    assert len(set(actions)) > 1  # not degenerate
+
+
+# (c) Fail-loud gates: Boltzmann / non-DQN scheme / flag off all raise.
+def test_choose_action_diagonal_raises_on_boltzmann():
+    agent = _actcond_agent(idx=12)
+    agent.boltzmann_temperature = 0.5
+    obs = np.random.randn(31).astype(np.float32)
+    preds = T.zeros((9, agent.gsp_network_output))
+    with pytest.raises(ValueError, match='BOLTZMANN_TEMPERATURE'):
+        agent.choose_action_diagonal(obs, preds, agent.networks, test=True)
+
+
+def test_choose_action_diagonal_raises_on_non_dqn_scheme():
+    agent = _actcond_agent(idx=13)
+    obs = np.random.randn(31).astype(np.float32)
+    preds = T.zeros((9, agent.gsp_network_output))
+    # agent.gsp_networks is a REAL 'DDPG'-scheme dict (the head itself).
+    with pytest.raises(ValueError, match='DQN/DDQN'):
+        agent.choose_action_diagonal(obs, preds, agent.gsp_networks, test=True)
+
+
+def test_choose_action_diagonal_raises_when_flag_off():
+    cfg = _base_config()  # no GSP_ACTION_CONDITIONED
+    agent = Actor(
+        id=14, config=cfg,
+        network='DDQN', input_size=31, output_size=9,
+        min_max_action=1, meta_param_size=0,
+        gsp=True, gsp_input_size=6, gsp_output_size=5,
+    )
+    obs = np.random.randn(31).astype(np.float32)
+    preds = T.zeros((9, agent.gsp_network_output))
+    with pytest.raises(RuntimeError, match='not engaged'):
+        agent.choose_action_diagonal(obs, preds, agent.networks, test=True)
+
+
+# (d) preds row-count mismatch vs n_actions raises.
+def test_choose_action_diagonal_raises_on_preds_row_mismatch():
+    agent = _actcond_agent(idx=15)
+    obs = np.random.randn(31).astype(np.float32)
+    preds = T.zeros((8, agent.gsp_network_output))  # 8 rows, 9 actions
+    with pytest.raises(ValueError, match='row-count mismatch'):
+        agent.choose_action_diagonal(obs, preds, agent.networks, test=True)
+
+
+# ---------------------------------------------------------------------------
+# Replay width contract: the engaged head's replay stores AUGMENTED obs
+# (gsp_network_input + N) — the exact width learn_gsp_mse's #46 assert checks.
+# ---------------------------------------------------------------------------
+def test_action_conditioned_replay_width_and_learn_smoke():
+    agent = _actcond_agent(idx=16, GSP_BATCH_SIZE=8)
+    _in = agent.gsp_network_input          # 6
+    _n = 9
+    _k = agent.gsp_network_output          # 5
+    replay = agent.gsp_networks['replay']
+    assert replay.num_observations == _in + _n
+    assert replay.state_memory.shape[1] == _in + _n
+
+    # Store augmented (obs + one-hot) samples and run one supervised head
+    # learn step through learn_gsp_mse — the store-width assert must pass and
+    # the loss must be finite.
+    rng = np.random.default_rng(0)
+    for _ in range(64):
+        a = int(rng.integers(_n))
+        enc = np.zeros(_n, dtype=np.float32)
+        enc[a] = 1.0
+        s = np.concatenate([rng.normal(size=_in).astype(np.float32), enc])
+        label = rng.normal(size=_k).astype(np.float32)
+        agent.store_gsp_transition(s, label, 0, s, 0)
+    result = agent.learn_gsp_mse(agent.gsp_networks)
+    assert result is not None
+    _loss, _batch_corr = result
+    assert np.isfinite(float(_loss))
+
+
+def test_action_conditioned_off_replay_width_unchanged():
+    """Flag off -> replay width stays gsp_network_input (legacy regression)."""
+    cfg = _base_config()
+    agent = Actor(
+        id=17, config=cfg,
+        network='DDQN', input_size=31, output_size=9,
+        min_max_action=1, meta_param_size=0,
+        gsp=True, gsp_input_size=6, gsp_output_size=5,
+    )
+    replay = agent.gsp_networks['replay']
+    assert replay.num_observations == agent.gsp_network_input
+    assert replay.state_memory.shape[1] == agent.gsp_network_input

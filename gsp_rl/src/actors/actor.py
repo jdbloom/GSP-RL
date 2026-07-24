@@ -516,7 +516,16 @@ class Actor(NetworkAids):
                     self.gsp_networks = self.build_DDPG_gsp()
                     self.gsp_networks['learning_scheme'] = 'DDPG'
                     self.gsp_networks['output_size'] = self.gsp_network_output
-                    self.gsp_networks['replay'] = ReplayBuffer(self.mem_size, self.gsp_network_input, self.gsp_network_output, 'Continuous', recency_halflife=self.recency_halflife)
+                    # GSP_ACTION_CONDITIONED: the host (RL-CT) stores the head
+                    # obs AUGMENTED with the action encoding (one-hot), so the
+                    # replay's state columns must be gsp_network_input +
+                    # gsp_action_cond_dim wide — the exact width learn_gsp_mse's
+                    # store-width assert checks. Disengaged -> cond term is 0,
+                    # byte-identical legacy width.
+                    _gsp_replay_obs_width = self.gsp_network_input
+                    if getattr(self, 'gsp_action_conditioned_engaged', False):
+                        _gsp_replay_obs_width += int(self.gsp_action_cond_dim)
+                    self.gsp_networks['replay'] = ReplayBuffer(self.mem_size, _gsp_replay_obs_width, self.gsp_network_output, 'Continuous', recency_halflife=self.recency_halflife)
                     self.gsp_networks['learn_step_counter'] = 0
             elif learning_scheme == 'TD3':
                 if self.recurrent_gsp:
@@ -786,6 +795,70 @@ class Actor(NetworkAids):
         with T.no_grad():
             _preds = _head.forward(_batch)  # (N, K)
         return _preds
+
+    def choose_action_diagonal(self, observation, preds, networks, test=False):
+        """Diagonal-Q action selection over per-action forecast-spliced obs.
+
+        observation: (n_obs,) PRE-SPLICE egocentric obs (no GSP slot).
+        preds: (N, K) per-action forecasts (predict_gsp_actions output, possibly
+        eval-ablated row-wise by the caller).
+        Builds obs_a = concat(observation, preds[a]) for each a, one batched
+        q_eval forward -> (N, n_actions), takes diag, argmax. Epsilon contract
+        mirrors choose_action's DQN/DDQN branch EXACTLY (test -> eval_epsilon
+        draw; train -> self.epsilon draw; random draw -> np.random.choice(
+        self.action_space)). BOLTZMANN_TEMPERATURE is unsupported -> raise.
+        Returns the int action.
+        """
+        # Fail-loud gates (before any RNG draw so seed-parity is unaffected).
+        if networks['learning_scheme'] not in {'DQN', 'DDQN'}:
+            raise ValueError(
+                "choose_action_diagonal requires a DQN/DDQN networks dict; got "
+                f"learning_scheme={networks['learning_scheme']!r}."
+            )
+        if not getattr(self, 'gsp_action_conditioned_engaged', False):
+            raise RuntimeError(
+                "choose_action_diagonal called but GSP_ACTION_CONDITIONED is "
+                "not engaged (gsp_action_conditioned_engaged is False)."
+            )
+        if getattr(self, 'boltzmann_temperature', 0):
+            raise ValueError(
+                "choose_action_diagonal does not support BOLTZMANN_TEMPERATURE "
+                f"({self.boltzmann_temperature}); diagonal selection is greedy-only."
+            )
+        n_actions = len(self.action_space)
+        _n_pred_rows = int(len(preds))
+        if _n_pred_rows != n_actions:
+            raise ValueError(
+                "choose_action_diagonal preds row-count mismatch: got "
+                f"{_n_pred_rows} rows, expected n_actions={n_actions}."
+            )
+
+        # Epsilon contract -- identical RNG call order to choose_action's
+        # DQN/DDQN branch (single np.random.random() gate draw, then
+        # np.random.choice on the random path) so per-call seed-parity with
+        # existing arms holds.
+        if test:
+            if self.eval_epsilon > 0 and np.random.random() < self.eval_epsilon:
+                return int(np.random.choice(self.action_space))
+        elif not (np.random.random() > self.epsilon):
+            return int(np.random.choice(self.action_space))
+
+        # Greedy branch: one batched q_eval forward over the N spliced obs.
+        with T.no_grad():
+            _device = networks['q_eval'].device
+            _obs_t = T.tensor(observation, dtype=T.float).to(_device)  # (n_obs,)
+            _preds_t = T.as_tensor(preds, dtype=T.float).to(_device)   # (N, K)
+            _batch = T.cat(
+                [_obs_t.unsqueeze(0).expand(n_actions, -1), _preds_t], dim=1
+            )  # (N, n_obs + K)
+            q = networks['q_eval'].forward(_batch)  # (N, n_actions)
+            if q.shape != (n_actions, n_actions):
+                raise RuntimeError(
+                    "choose_action_diagonal q_eval output shape drift: got "
+                    f"{tuple(q.shape)}, expected ({n_actions}, {n_actions}) -- "
+                    "head/actor action-count mismatch."
+                )
+            return int(T.argmax(T.diagonal(q)))
 
     def choose_actions_batch(self, observations, networks, test=False):
         """Batched action selection for multiple observations in one forward pass.
