@@ -298,3 +298,17 @@ def test_action_conditioned_off_replay_width_unchanged():
     replay = agent.gsp_networks['replay']
     assert replay.num_observations == agent.gsp_network_input
     assert replay.state_memory.shape[1] == agent.gsp_network_input
+
+
+def test_failure_action_attrs_defined():
+    """Regression: the choose_agent_action failure branch returns
+    (failure_action, failure_action_code); failure_action was unassigned until
+    2026-07-24 (AttributeError on the first robot-failure run — De Hauwere)."""
+    agent = Actor(
+        id=1, config=_base_config(),
+        network='DDQN', input_size=31, output_size=9,
+        min_max_action=1, meta_param_size=0,
+        gsp=False, gsp_input_size=1, gsp_output_size=1,
+    )
+    assert agent.failure_action == [0, 0, 0]
+    assert agent.failure_action_code == 9

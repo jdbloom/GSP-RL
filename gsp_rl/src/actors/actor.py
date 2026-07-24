@@ -85,6 +85,14 @@ class Actor(NetworkAids):
 
         self.action_space = [i for i in range(self.output_size)]
         self.failure_action_code = len(self.action_space)
+        # Wheel-command no-op returned for a FAILED robot (RL-CT
+        # choose_agent_action failure branch). Was referenced but never
+        # assigned anywhere in the fork lineage — the branch raised
+        # AttributeError the first time a robot-failure run exercised it
+        # (2026-07-24 De Hauwere solo evals). [0, 0, 0] mirrors the
+        # None-network no-op; failure_action_code stays the len(action_space)
+        # sentinel so logs distinguish "failed" from real action 0.
+        self.failure_action = [0, 0, 0]
 
         self.gsp = gsp
         self.recurrent_gsp = recurrent_gsp
