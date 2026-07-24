@@ -1534,6 +1534,24 @@ class Actor(NetworkAids):
         # --- GSP head diagnostics ---
         if self.gsp_networks is not None and hasattr(self, 'diag_gsp_eval_batch') and self.diag_gsp_eval_batch is not None:
             gsp_main = self._main_network(self.gsp_networks)
+            # Width guard: the diagnostic pool is the RAW gsp_obs stream, but a
+            # head whose input is wider than the raw obs (e.g. the action-
+            # conditioned head appends a one-hot: input = gsp_network_input +
+            # cond_dim) cannot consume it — compute_fau's forward crashed the
+            # whole run (2026-07-24, all 3 actcond K5 cells at the first diag
+            # tick). Augmenting with a zero one-hot would probe the head
+            # out-of-distribution, so SKIP head diagnostics on width mismatch
+            # and say so loudly once. General guard, not actcond-specific.
+            if gsp_main is not None:
+                _fc1_in = getattr(getattr(gsp_main, 'fc1', None), 'in_features', None)
+                if (_fc1_in is not None
+                        and self.diag_gsp_eval_batch.shape[-1] != _fc1_in):
+                    if not getattr(self, '_diag_gsp_width_warned', False):
+                        print(f"[DIAG] gsp-head diagnostics SKIPPED: pool width "
+                              f"{self.diag_gsp_eval_batch.shape[-1]} != head input "
+                              f"{_fc1_in} (width-augmented head, e.g. actcond)")
+                        self._diag_gsp_width_warned = True
+                    gsp_main = None
             if gsp_main is not None:
                 gsp_device = next(gsp_main.parameters()).device
                 gsp_batch = T.from_numpy(self.diag_gsp_eval_batch).to(gsp_device)
