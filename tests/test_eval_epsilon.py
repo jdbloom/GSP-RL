@@ -16,8 +16,14 @@ class MinimalActor:
     def DQN_DDQN_choose_action(self, observation, networks):
         return self._greedy_sentinel
 
-# Bind the REAL choose_action from Actor so the test exercises the edited code.
+    # boltzmann_temperature=0 -> _greedy_or_boltzmann routes to
+    # DQN_DDQN_choose_action (the sentinel), matching the real Actor default.
+    boltzmann_temperature = 0.0
+
+# Bind the REAL choose_action (and its greedy dispatcher) from Actor so the
+# test exercises the edited code.
 MinimalActor.choose_action = Actor.choose_action
+MinimalActor._greedy_or_boltzmann = Actor._greedy_or_boltzmann
 
 
 @pytest.mark.parametrize("n_draws", [200])
