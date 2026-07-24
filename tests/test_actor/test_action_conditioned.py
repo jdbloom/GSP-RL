@@ -312,3 +312,22 @@ def test_failure_action_attrs_defined():
     )
     assert agent.failure_action == [0, 0, 0]
     assert agent.failure_action_code == 9
+
+
+def test_diagnostics_skip_on_width_mismatch():
+    """Regression 2026-07-24: compute_fau fed the raw 19-wide diag pool into
+    the 28-input actcond head and crashed all K5 actcond cells at the first
+    diagnostics tick. Width-mismatched pools must SKIP head diagnostics."""
+    import numpy as np
+    agent = _actcond_agent()
+    raw_width = agent.gsp_network_input  # un-augmented pool width
+    agent.diag_gsp_eval_batch = np.zeros((8, raw_width), dtype=np.float32)
+    agent.diagnostics_enabled = True
+    # compute_diagnostics early-returns without a frozen ACTOR eval batch;
+    # freeze one at the actor head's true input width.
+    _actor_net = agent._main_network(agent.networks)
+    agent.diag_actor_eval_batch = np.zeros(
+        (8, _actor_net.fc1.in_features), dtype=np.float32)
+    out = agent.compute_diagnostics()  # must not raise
+    assert not any(k.startswith('diag_gsp_fau') for k in out), out
+    assert agent._diag_gsp_width_warned
