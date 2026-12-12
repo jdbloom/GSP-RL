@@ -2128,7 +2128,7 @@ class NetworkAids(Hyperparameters):
     def learn_attention(self, networks):
         if networks['replay'].mem_ctr < self.gsp_batch_size:
             return 0
-        observations, labels = self.sample_attention_memory(networks)
+        observations, labels = self.sample_attention_memory(networks, self.gsp_batch_size)
         networks['learn_step_counter'] += 1
         networks['attention'].optimizer.zero_grad()
         pred_headings = networks['attention'](observations)
@@ -2198,7 +2198,7 @@ class NetworkAids(Hyperparameters):
         vicreg_enabled = self.gsp_vicreg_enabled
 
         if recurrent:
-            mem_result = self.sample_memory(networks)
+            mem_result = self.sample_memory(networks, self.gsp_batch_size)
             if len(mem_result) == 7:
                 states, labels, _, _, _, _, _ = mem_result
             else:
@@ -2216,7 +2216,7 @@ class NetworkAids(Hyperparameters):
             # extraction hook). Only apply to non-recurrent for now.
             loss = mse_loss
         else:
-            states, labels, _, _, _ = self.sample_memory(networks)
+            states, labels, _, _, _ = self.sample_memory(networks, self.gsp_batch_size)
             networks['actor'].optimizer.zero_grad()
             if vicreg_enabled:
                 preds, features = networks['actor'].forward(states, return_features=True)
@@ -2447,8 +2447,9 @@ class NetworkAids(Hyperparameters):
     def store_attention_transition(self, s, y, networks):
         networks['replay'].store_transition(s, y)
 
-    def sample_memory(self, networks):
-        result = networks['replay'].sample_buffer(self.batch_size)
+    def sample_memory(self, networks, batch_size=None):
+        batch_size = self.batch_size if batch_size is None else batch_size
+        result = networks['replay'].sample_buffer(batch_size)
         if networks['learning_scheme'] in {'DQN', 'DDQN'}:
             device = networks['q_eval'].device
         elif networks['learning_scheme'] in {'DDPG', 'RDDPG', 'TD3'}:
@@ -2494,8 +2495,9 @@ class NetworkAids(Hyperparameters):
             dones = T.as_tensor(dones).to(device)
             return states, actions, rewards, states_, dones
 
-    def sample_attention_memory(self, networks):
-        observations, labels = networks['replay'].sample_buffer(self.batch_size)
+    def sample_attention_memory(self, networks, batch_size=None):
+        batch_size = self.batch_size if batch_size is None else batch_size
+        observations, labels = networks['replay'].sample_buffer(batch_size)
         observations = T.as_tensor(observations, dtype=T.float32).to(networks['attention'].device)
         labels = T.as_tensor(labels, dtype=T.float32).to(networks['attention'].device)
         return observations, labels
