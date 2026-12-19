@@ -40,6 +40,8 @@ class ReplayBuffer():
             recency_halflife: float = 0,
             phi_size: int = 0,
             gsp_label_size: int = 1,
+            nstep: int = 1,
+            gamma: float = None,
     ) -> None:
         """Initialize replay buffer.
 
@@ -69,6 +71,15 @@ class ReplayBuffer():
         """
         self.mem_size = max_size
         self.mem_ctr = 0
+        self.nstep = nstep
+        self.gamma = gamma
+        self.last_indices = None
+        if nstep > 1:
+            if gamma is None:
+                raise ValueError("nstep > 1 requires gamma")
+            self.discount_memory = np.ones(max_size, dtype=np.float32)
+            self._windows = {}
+            self._last_next = {}
         self.action_type = action_type
         # Observation width of the state columns. Exposed as an attribute so
         # width contracts (e.g. the GSP_ACTION_CONDITIONED store-width assert
@@ -116,8 +127,12 @@ class ReplayBuffer():
             gsp_obs: np.ndarray = None,
             gsp_label: np.ndarray = None,
             phi: np.ndarray = None,
+            agent: int = 0,
     ) -> None:
         """Store a SARSD experience, optionally with co-indexed GSP data.
+
+        With nstep > 1 the transition enters the per-``agent`` window and a row
+        is written once the window holds nstep steps or ``done`` flushes it.
 
         Args:
             state: Current observation.
@@ -131,7 +146,14 @@ class ReplayBuffer():
                 gsp_obs_size > 0, zero is stored at this index.
             phi: Successor-Features cumulant vector (phi_size floats). When None
                 and phi_size > 0, zeros are stored at this index.
+            agent: window key when nstep > 1 (ignored otherwise).
         """
+        if self.nstep > 1:
+            self._store_nstep(state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent)
+            return
+        self._write(state, action, reward, state_, done, gsp_obs, gsp_label, phi)
+
+    def _write(self, state, action, reward, state_, done, gsp_obs, gsp_label, phi):
         mem_index = self.mem_ctr % self.mem_size
         self.state_memory[mem_index] = state
         self.action_memory[mem_index] = action
@@ -150,7 +172,43 @@ class ReplayBuffer():
                 phi if phi is not None else self._zero_phi
             )
         self.mem_ctr += 1
-        
+
+    def _store_nstep(self, state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent):
+        win = self._windows.setdefault(agent, [])
+        win.append((state, action, reward, gsp_obs, gsp_label, phi))
+        if done:
+            self._emit_all(win, state_, True)
+        elif len(win) == self.nstep:
+            self._emit(win, 0, state_, False)
+            win.pop(0)
+        self._last_next[agent] = state_
+
+    def _emit(self, win, j, state_, done):
+        m = len(win) - j
+        ret = 0.0
+        for i in range(m):
+            ret += (self.gamma ** i) * win[j + i][2]
+        s, a, _, gsp_obs, gsp_label, phi = win[j]
+        idx = self.mem_ctr % self.mem_size
+        self.discount_memory[idx] = self.gamma ** m
+        self._write(s, a, ret, state_, done, gsp_obs, gsp_label, phi)
+
+    def _emit_all(self, win, state_, done):
+        for j in range(len(win)):
+            self._emit(win, j, state_, done)
+        win.clear()
+
+    def end_episode(self) -> None:
+        """Flush every agent's window at episode end (truncation, never done).
+
+        Remaining entries are written with their shorter m and bootstrap from
+        the last observed next state. Windows never span episodes.
+        """
+        if self.nstep <= 1:
+            return
+        for agent, win in self._windows.items():
+            if win:
+                self._emit_all(win, self._last_next[agent], False)
 
     def sample_buffer(self, batch_size: int) -> tuple[np.ndarray, ...]:
         """Sample a batch of experiences from the buffer.
@@ -197,7 +255,8 @@ class ReplayBuffer():
         max_mem = min(self.mem_ctr, self.mem_size)
         if self.recency_halflife <= 0:
             # OFF path: exact prior code — no p= argument, bit-identical.
-            return np.random.choice(max_mem, batch_size, replace=False)
+            self.last_indices = np.random.choice(max_mem, batch_size, replace=False)
+            return self.last_indices
         # ON path: exponential recency weighting.
         # ages[i] = number of stores since slot i was written.
         # Unified formula handles both not-yet-full and wrapped cases:
@@ -206,7 +265,8 @@ class ReplayBuffer():
         ages = (self.mem_ctr - 1 - np.arange(max_mem)) % max_mem
         raw_weights = np.exp(-ages.astype(np.float64) / self.recency_halflife)
         weights = raw_weights / raw_weights.sum()
-        return np.random.choice(max_mem, batch_size, replace=False, p=weights)
+        self.last_indices = np.random.choice(max_mem, batch_size, replace=False, p=weights)
+        return self.last_indices
 
     def sample_buffer_sf(self, batch_size: int) -> tuple[np.ndarray, ...]:
         """Sample a batch for the Successor-Features learn step (GSP_SF_ENABLED).
