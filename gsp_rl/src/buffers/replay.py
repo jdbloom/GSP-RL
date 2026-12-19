@@ -80,6 +80,7 @@ class ReplayBuffer():
             self.discount_memory = np.ones(max_size, dtype=np.float32)
             self._windows = {}
             self._last_next = {}
+            self._last_step = {}
         self.action_type = action_type
         # Observation width of the state columns. Exposed as an attribute so
         # width contracts (e.g. the GSP_ACTION_CONDITIONED store-width assert
@@ -127,7 +128,8 @@ class ReplayBuffer():
             gsp_obs: np.ndarray = None,
             gsp_label: np.ndarray = None,
             phi: np.ndarray = None,
-            agent: int = 0,
+            agent: int = None,
+            step: int = None,
     ) -> None:
         """Store a SARSD experience, optionally with co-indexed GSP data.
 
@@ -146,10 +148,14 @@ class ReplayBuffer():
                 gsp_obs_size > 0, zero is stored at this index.
             phi: Successor-Features cumulant vector (phi_size floats). When None
                 and phi_size > 0, zeros are stored at this index.
-            agent: window key when nstep > 1 (ignored otherwise).
+            agent: window key; required when nstep > 1 (ignored otherwise).
+            step: environment tick of this store; required when nstep > 1.
+                A step other than previous+1 for an agent flushes its window
+                (rows not done); a step <= previous with a non-empty window
+                means end_episode() was not called and raises RuntimeError.
         """
         if self.nstep > 1:
-            self._store_nstep(state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent)
+            self._store_nstep(state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent, step)
             return
         self._write(state, action, reward, state_, done, gsp_obs, gsp_label, phi)
 
@@ -173,8 +179,20 @@ class ReplayBuffer():
             )
         self.mem_ctr += 1
 
-    def _store_nstep(self, state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent):
+    def _store_nstep(self, state, action, reward, state_, done, gsp_obs, gsp_label, phi, agent, step):
+        if agent is None or step is None:
+            raise ValueError("nstep > 1 requires store_transition(..., agent=<index>, step=<tick>)")
         win = self._windows.setdefault(agent, [])
+        if win:
+            last = self._last_step[agent]
+            if step <= last:
+                raise RuntimeError(
+                    f"agent {agent}: store at step {step} into a non-empty n-step window "
+                    f"(last step {last}); end_episode() was not called at the end of the previous episode"
+                )
+            if step != last + 1:
+                self._emit_all(win, self._last_next[agent], False)
+        self._last_step[agent] = step
         win.append((state, action, reward, gsp_obs, gsp_label, phi))
         if done:
             self._emit_all(win, state_, True)

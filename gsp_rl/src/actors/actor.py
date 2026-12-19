@@ -1120,10 +1120,10 @@ class Actor(NetworkAids):
             else:
                 self.last_gsp_loss = float(loss)
 
-    def store_agent_transition(self, s, a, r, s_, d, gsp_obs=None, gsp_label=None, phi=None, agent=None):
-        if self.n_step > 1 and agent is None:
-            raise ValueError("N_STEP > 1 requires store_agent_transition(..., agent=<robot index>)")
-        self.store_transition(s, a, r, s_, d, self.networks, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi, agent=agent)
+    def store_agent_transition(self, s, a, r, s_, d, gsp_obs=None, gsp_label=None, phi=None, agent=None, step=None):
+        if self.n_step > 1 and (agent is None or step is None):
+            raise ValueError("N_STEP > 1 requires store_agent_transition(..., agent=<robot index>, step=<tick>)")
+        self.store_transition(s, a, r, s_, d, self.networks, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi, agent=agent, step=step)
 
     def end_episode(self):
         """Flush n-step windows at episode end (time-out = truncation). No-op when N_STEP is 1."""

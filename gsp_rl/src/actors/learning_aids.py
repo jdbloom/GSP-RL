@@ -2449,13 +2449,13 @@ class NetworkAids(Hyperparameters):
     def decrement_epsilon(self):
         self.epsilon = max(self.epsilon-self.eps_dec, self.eps_min)
 
-    def store_transition(self, s, a, r, s_, d, networks, gsp_obs=None, gsp_label=None, phi=None, agent=None):
+    def store_transition(self, s, a, r, s_, d, networks, gsp_obs=None, gsp_label=None, phi=None, agent=None, step=None):
         # Only forward phi when set (SF path). The SequenceReplayBuffer / attention
         # buffers used by RDDPG/GSP do not accept a phi kwarg, so passing it
         # unconditionally would break every non-SF store. Keeps the legacy call
         # signature byte-identical when GSP_SF_ENABLED is off.
-        if self.n_step > 1:
-            networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label, agent=agent)
+        if getattr(networks['replay'], 'nstep', 1) > 1:
+            networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label, agent=agent, step=step)
         elif phi is None:
             networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label)
         else:
