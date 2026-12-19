@@ -287,6 +287,12 @@ class Hyperparameters:
         self.grad_clip_norm = float(config.get('GRAD_CLIP_NORM', 0.0))
         self.reward_scale = float(config.get('REWARD_SCALE', 1.0))
         self.q_target_clip = float(config.get('Q_TARGET_CLIP', 0.0))
+        _n = config.get('N_STEP')
+        if _n is None:
+            _n = 1
+        if isinstance(_n, bool) or not isinstance(_n, int) or _n < 1:
+            raise ValueError(f"N_STEP must be an int >= 1 or absent, got {_n!r}")
+        self.n_step = _n
         # Recency-weighted replay: exponential half-life (in stores) for the
         # sampling probability.  0 (default) = OFF, uniform sampling,
         # bit-identical to all prior runs.  When > 0, recent transitions are
@@ -869,14 +875,16 @@ class NetworkAids(Hyperparameters):
     # flags (reward_scale=1, q_target_clip=0, grad_clip_norm=0, critic_loss=mse)
     # each helper is a no-op / identity, so all five algorithms reproduce their
     # exact prior behavior.
-    def _q_target(self, rewards, bootstrap):
+    def _q_target(self, rewards, bootstrap, discount=None):
         """Reward-scaled, optionally target-clipped Bellman target.
         `rewards` and `bootstrap` must already be broadcast-compatible (callers
-        match the original per-algorithm shaping)."""
+        match the original per-algorithm shaping). `discount` (n-step: gamma^m
+        per row) replaces self.gamma when given."""
+        gamma = self.gamma if discount is None else discount
         if self.reward_scale == 1.0:
-            target = rewards + self.gamma * bootstrap
+            target = rewards + gamma * bootstrap
         else:
-            target = self.reward_scale * rewards + self.gamma * bootstrap
+            target = self.reward_scale * rewards + gamma * bootstrap
         if self.q_target_clip > 0:
             target = T.clamp(target, -self.q_target_clip, self.q_target_clip)
         return target
@@ -1128,7 +1136,14 @@ class NetworkAids(Hyperparameters):
 
         q_next[dones] = 0.0
 
-        q_target = self._q_target(rewards, q_next[indices, max_actions])
+        replay = networks['replay']
+        if self.n_step > 1:
+            discount = T.as_tensor(
+                replay.discount_memory[replay.last_indices], dtype=T.float32
+            ).to(q_next.device)
+            q_target = self._q_target(rewards, q_next[indices, max_actions], discount)
+        else:
+            q_target = self._q_target(rewards, q_next[indices, max_actions])
 
         loss = self._critic_loss_fn(q_target, q_pred)
 
@@ -2434,12 +2449,14 @@ class NetworkAids(Hyperparameters):
     def decrement_epsilon(self):
         self.epsilon = max(self.epsilon-self.eps_dec, self.eps_min)
 
-    def store_transition(self, s, a, r, s_, d, networks, gsp_obs=None, gsp_label=None, phi=None):
+    def store_transition(self, s, a, r, s_, d, networks, gsp_obs=None, gsp_label=None, phi=None, agent=None, step=None):
         # Only forward phi when set (SF path). The SequenceReplayBuffer / attention
         # buffers used by RDDPG/GSP do not accept a phi kwarg, so passing it
         # unconditionally would break every non-SF store. Keeps the legacy call
         # signature byte-identical when GSP_SF_ENABLED is off.
-        if phi is None:
+        if getattr(networks['replay'], 'nstep', 1) > 1:
+            networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label, agent=agent, step=step)
+        elif phi is None:
             networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label)
         else:
             networks['replay'].store_transition(s, a, r, s_, d, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi)

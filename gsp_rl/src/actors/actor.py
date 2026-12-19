@@ -16,6 +16,7 @@ import torch.optim as Adam
 
 import numpy as np
 import math
+import logging
 
 from gsp_rl.src.buffers import(
     ReplayBuffer,
@@ -23,6 +24,8 @@ from gsp_rl.src.buffers import(
     AttentionSequenceReplayBuffer
 )
 from gsp_rl.src.actors.learning_aids import NetworkAids
+
+_learn_logger = logging.getLogger("stelaris.learn")
 from gsp_rl.src.actors.feature_stats import RunningStandardizer
 from gsp_rl.src.networks.jepa import JEPAEncoder, JEPAPredictor
 
@@ -270,6 +273,20 @@ class Actor(NetworkAids):
         self.last_gsp_jepa_stats: dict | None = None
 
     def build_networks(self, learning_scheme):
+        if self.n_step > 1:
+            _blockers = [
+                name for name, on in (
+                    ('GSP_E2E_ENABLED', self.gsp_e2e_enabled),
+                    ('GSP_SF_ENABLED', getattr(self, 'gsp_sf_enabled', False)),
+                    ('GSP_JEPA_COUPLE_VALUE', getattr(self, 'gsp_jepa_couple_value', False)),
+                ) if on
+            ]
+            if learning_scheme != 'DDQN' or _blockers:
+                raise ValueError(
+                    f"N_STEP={self.n_step} supports only plain DDQN; got "
+                    f"scheme={learning_scheme!r}, incompatible flags={_blockers}"
+                )
+            _learn_logger.info("N_STEP: ENGAGED n=%d gamma=%s", self.n_step, self.gamma)
         # GSP_SPLICE_ADVANTAGE_ONLY effective gate. The flag targets exactly one
         # architecture: a discrete Q-head (DQN/DDQN) with a K-dim GSP prediction
         # spliced at columns [input_size, input_size+K) of the augmented obs.
@@ -389,7 +406,7 @@ class Actor(NetworkAids):
             gsp_obs_sz = self.gsp_network_input if _needs_gsp_obs else 0
             # E2E label width == head output width (K) — see the DQN branch above.
             gsp_label_sz = int(self.gsp_network_output) if self.gsp_e2e_enabled else 1
-            self.networks['replay'] = ReplayBuffer(self.mem_size, self.network_input_size, 1, 'Discrete', gsp_obs_size=gsp_obs_sz, recency_halflife=self.recency_halflife, phi_size=_phi_sz, gsp_label_size=gsp_label_sz)
+            self.networks['replay'] = ReplayBuffer(self.mem_size, self.network_input_size, 1, 'Discrete', gsp_obs_size=gsp_obs_sz, recency_halflife=self.recency_halflife, phi_size=_phi_sz, gsp_label_size=gsp_label_sz, nstep=self.n_step, gamma=self.gamma)
             self.networks['learn_step_counter'] = 0
         elif learning_scheme == 'DDPG':
             actor_nn_args = {
@@ -1103,8 +1120,15 @@ class Actor(NetworkAids):
             else:
                 self.last_gsp_loss = float(loss)
 
-    def store_agent_transition(self, s, a, r, s_, d, gsp_obs=None, gsp_label=None, phi=None):
-        self.store_transition(s, a, r, s_, d, self.networks, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi)
+    def store_agent_transition(self, s, a, r, s_, d, gsp_obs=None, gsp_label=None, phi=None, agent=None, step=None):
+        if self.n_step > 1 and (agent is None or step is None):
+            raise ValueError("N_STEP > 1 requires store_agent_transition(..., agent=<robot index>, step=<tick>)")
+        self.store_transition(s, a, r, s_, d, self.networks, gsp_obs=gsp_obs, gsp_label=gsp_label, phi=phi, agent=agent, step=step)
+
+    def end_episode(self):
+        """Flush n-step windows at episode end (time-out = truncation). No-op when N_STEP is 1."""
+        if self.n_step > 1:
+            self.networks['replay'].end_episode()
     
     def store_gsp_transition(self, s, a, r, s_, d):
         if self.attention_gsp:
