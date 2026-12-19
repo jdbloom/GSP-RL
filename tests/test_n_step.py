@@ -35,7 +35,7 @@ def feed(buf, agent, rewards, dones=None, start=0, a_off=0):
     for k, r in enumerate(rewards):
         t = start + k
         d = bool(dones[k]) if dones is not None else False
-        buf.store_transition(st(t), (t + a_off) % 3, r, st(t + 1), d, agent=agent)
+        buf.store_transition(st(t), (t + a_off) % 3, r, st(t + 1), d, agent=agent, step=t)
 
 
 def rows(buf):
@@ -68,7 +68,7 @@ def test_n1_actor_same_rng_and_target():
     a2 = make_actor(N_STEP=1)
     for t in range(10):
         a1.store_agent_transition(st(t), t % 3, float(t), st(t + 1), False)
-        a2.store_agent_transition(st(t), t % 3, float(t), st(t + 1), False, agent=t % 4)
+        a2.store_agent_transition(st(t), t % 3, float(t), st(t + 1), False, agent=t % 4, step=t)
     np.random.seed(5)
     b1 = a1.networks['replay'].sample_buffer(4)
     np.random.seed(5)
@@ -132,7 +132,7 @@ def test_interleaved_agents_never_mix():
     for t in range(4):
         for ag in range(2):
             rew = 100.0 * ag + t
-            buf.store_transition(st(t + 1000 * ag), ag, rew, st(t + 1 + 1000 * ag), False, agent=ag)
+            buf.store_transition(st(t + 1000 * ag), ag, rew, st(t + 1 + 1000 * ag), False, agent=ag, step=t)
     buf.end_episode()
     n = buf.mem_ctr
     assert n == 8
@@ -178,7 +178,7 @@ def test_learn_uses_gamma_m_and_raw_R_scaled_once():
     a = make_actor(N_STEP=3, REWARD_SCALE=0.5, Q_TARGET_CLIP=1000.0)
     for ep in range(3):
         for t in range(6):
-            a.store_agent_transition(st(t), t % 3, float(t + 1), st(t + 1), False, agent=0)
+            a.store_agent_transition(st(t), t % 3, float(t + 1), st(t + 1), False, agent=0, step=t)
         a.end_episode()
     seen = {}
     orig = a._q_target
@@ -240,3 +240,135 @@ def test_store_without_agent_raises_when_engaged():
     a = make_actor(N_STEP=3)
     with pytest.raises(ValueError):
         a.store_agent_transition(st(0), 0, 1.0, st(1), False)
+    with pytest.raises(ValueError):
+        a.store_agent_transition(st(0), 0, 1.0, st(1), False, agent=0)
+
+
+def test_missing_step_or_agent_raises_at_buffer():
+    buf = nbuf(3)
+    with pytest.raises(ValueError):
+        buf.store_transition(st(0), 0, 1.0, st(1), False, agent=0)
+    with pytest.raises(ValueError):
+        buf.store_transition(st(0), 0, 1.0, st(1), False, step=0)
+
+
+def test_skipped_store_flushes_window_not_done_and_starts_new():
+    buf = nbuf(3)
+    g = GAMMA
+    for t in (0, 1):
+        buf.store_transition(st(t), 0, float(t + 1), st(t + 1), False, agent=0, step=t)
+    buf.store_transition(st(5), 0, 10.0, st(6), False, agent=0, step=5)
+    assert buf.mem_ctr == 2
+    np.testing.assert_allclose(buf.reward_memory[:2], [1 + 2 * g, 2.0], rtol=1e-6)
+    np.testing.assert_allclose(buf.discount_memory[:2], [g ** 2, g], rtol=1e-6)
+    assert [int(x[0]) for x in buf.new_state_memory[:2]] == [2, 2]
+    assert not buf.terminal_memory[:2].any()
+    buf.end_episode()
+    assert buf.mem_ctr == 3
+    np.testing.assert_allclose(buf.reward_memory[2], 10.0)
+    assert int(buf.state_memory[2][0]) == 5
+
+
+def test_gap_in_one_agent_leaves_other_agent_window_intact():
+    buf = nbuf(3)
+    for t in range(2):
+        for ag in range(2):
+            buf.store_transition(st(t + 100 * ag), 0, 1.0, st(t + 1 + 100 * ag), False, agent=ag, step=t)
+    buf.store_transition(st(2), 0, 1.0, st(3), False, agent=0, step=2)
+    buf.store_transition(st(104), 0, 1.0, st(105), False, agent=1, step=4)
+    assert buf.mem_ctr == 1 + 2
+    assert len(buf._windows[0]) == 2
+
+
+def test_missed_flush_raises_runtime_error_naming_end_episode():
+    buf = nbuf(3)
+    feed(buf, 0, [1.0, 1.0])
+    with pytest.raises(RuntimeError, match="end_episode"):
+        buf.store_transition(st(0), 0, 1.0, st(1), False, agent=0, step=0)
+    buf2 = nbuf(3)
+    feed(buf2, 0, [1.0, 1.0])
+    buf2.end_episode()
+    feed(buf2, 0, [1.0, 1.0])
+
+
+def test_missed_flush_raises_through_actor():
+    a = make_actor(N_STEP=3)
+    for t in range(2):
+        a.store_agent_transition(st(t), 0, 1.0, st(t + 1), False, agent=0, step=t)
+    with pytest.raises(RuntimeError, match="end_episode"):
+        a.store_agent_transition(st(0), 0, 1.0, st(1), False, agent=0, step=0)
+
+
+class _StubBuffer:
+    def __init__(self):
+        self.calls = []
+
+    def store_transition(self, s, a, r, s_, d, gsp_obs=None, gsp_label=None):
+        self.calls.append((a, r, d, gsp_obs, gsp_label))
+
+
+def test_agent_and_step_only_forwarded_to_nstep_buffer():
+    a = make_actor(N_STEP=3)
+    stub = _StubBuffer()
+    a.store_transition(st(0), 1, 2.0, st(1), False, {'replay': stub})
+    assert stub.calls == [(1, 2.0, False, None, None)]
+    a.store_transition(st(0), 1, 2.0, st(1), False, {'replay': stub}, agent=2, step=7)
+    assert len(stub.calls) == 2
+
+
+def test_q_target_clip_binds_on_nstep_target():
+    a = make_actor(N_STEP=3, REWARD_SCALE=1.0, Q_TARGET_CLIP=5.0)
+    r = T.tensor([100.0, -100.0, 1.0])
+    boot = T.tensor([0.0, 0.0, 1.0])
+    d = T.tensor([GAMMA ** 3] * 3)
+    out = a._q_target(r, boot, d)
+    assert out.tolist() == pytest.approx([5.0, -5.0, 1.0 + GAMMA ** 3])
+
+
+def test_q_target_clip_in_learn_step():
+    a = make_actor(N_STEP=3, REWARD_SCALE=1.0, Q_TARGET_CLIP=5.0)
+    for t in range(8):
+        a.store_agent_transition(st(t), t % 3, 1000.0, st(t + 1), False, agent=0, step=t)
+    a.end_episode()
+    seen = {}
+    orig = a._q_target
+
+    def spy(r, b, d=None):
+        out = orig(r, b, d)
+        seen['out'] = out.detach().cpu()
+        return out
+
+    a._q_target = spy
+    a.learn()
+    assert seen['out'].abs().max().item() <= 5.0 + 1e-6
+    assert (seen['out'] == 5.0).all()
+
+
+def test_e2e_blocker_raises():
+    with pytest.raises(ValueError, match="GSP_E2E_ENABLED"):
+        make_actor(N_STEP=3, GSP_E2E_ENABLED=True)
+
+
+def test_jepa_couple_blocker_raises():
+    with pytest.raises(ValueError, match="GSP_JEPA_COUPLE_VALUE"):
+        make_actor(N_STEP=3, GSP_JEPA_COUPLE_VALUE=True)
+
+
+def test_done_row_masks_bootstrap_in_learn():
+    a = make_actor(N_STEP=3)
+    for t in range(3):
+        a.store_agent_transition(st(t), 0, 1.0, st(t + 1), t == 2, agent=0, step=t)
+    for t in range(3):
+        a.store_agent_transition(st(t), 0, 1.0, st(t + 1), t == 2, agent=0, step=t)
+    seen = {}
+    orig = a._q_target
+
+    def spy(r, b, d=None):
+        seen['b'] = b.detach().cpu()
+        return orig(r, b, d)
+
+    a._q_target = spy
+    a.networks['replay'].mem_ctr = 6
+    a.batch_size = 6
+    a.learn()
+    assert (seen['b'] == 0).all()
